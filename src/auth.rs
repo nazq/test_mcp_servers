@@ -82,7 +82,9 @@ impl IntoResponse for AuthError {
 ///
 /// # Origin Validation
 ///
-/// Validates the `Origin` header to prevent DNS rebinding attacks. Allows:
+/// Validates the `Origin` header to prevent DNS rebinding attacks. When
+/// `Config::transport.allowed_origins` is set, that list replaces the rule
+/// below and is enforced by the transport. Otherwise allows:
 /// - No Origin header (non-browser clients)
 /// - `http://localhost:*`
 /// - `http://127.0.0.1:*`
@@ -130,11 +132,14 @@ pub async fn auth_middleware(
         }
     }
 
-    // Validate origin header for DNS rebinding protection
-    if let Some(origin) = request
-        .headers()
-        .get("origin")
-        .and_then(|v| v.to_str().ok())
+    // Validate origin header for DNS rebinding protection. When an explicit
+    // allow-list is configured (`MCP_ALLOWED_ORIGINS`) the transport enforces
+    // it instead of the built-in localhost rule.
+    if config.transport.allowed_origins.is_empty()
+        && let Some(origin) = request
+            .headers()
+            .get("origin")
+            .and_then(|v| v.to_str().ok())
         && !is_allowed_origin(origin)
     {
         tracing::debug!(origin = %origin, "Origin not allowed");

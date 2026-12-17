@@ -1,35 +1,57 @@
 //! Core MCP server implementation.
 
-use std::sync::Arc;
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    sync::{
+        Arc, Mutex, PoisonError, RwLock,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
+    time::Instant,
+};
 
 use axum::{Router, middleware, response::Json, routing::get};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use chrono::Utc;
-use rand::Rng;
-use rmcp::ErrorData as McpError;
+use rand::RngExt;
 use rmcp::{
-    handler::server::{ServerHandler, router::tool::ToolRouter, wrapper::Parameters},
-    model::{
-        CompleteResult, CompletionInfo, ExtensionCapabilities, Icon, Implementation,
-        ListResourceTemplatesResult, ListResourcesResult, ProtocolVersion, ReadResourceResult,
-        Reference, ServerCapabilities, ServerInfo,
+    ErrorData as McpError,
+    handler::server::{
+        ServerHandler, common::reject_cursor, router::tool::ToolRouter, tool::ToolCallContext,
+        wrapper::Parameters,
     },
-    task_handler,
-    task_manager::OperationProcessor,
-    tool, tool_handler, tool_router,
+    model::{
+        CacheScope, CallToolRequestParams, CallToolResponse, CancelTaskParams,
+        CompleteRequestParams, CompleteResult, CompletionInfo, CreateTaskResult,
+        ExtensionCapabilities, GetPromptRequestParams, GetPromptResponse, GetSkillRequestParams,
+        GetSkillResult, GetTaskParams, GetTaskResult, Icon, Implementation, InputRequest,
+        ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListSkillsResult,
+        ListToolsResult, MetaObject, PaginatedRequestParams, ProtocolVersion,
+        ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult, ReadResourceRequestParams,
+        ReadResourceResponse, ReadResourceResult, Reference, Resource, ResourceContents,
+        ResourceUpdatedNotificationParam, ServerCapabilities, ServerConfig, SubscribeRequestParams,
+        SubscriptionFilter, Tool, UnsubscribeRequestParams, UpdateTaskParams,
+    },
+    service::{NotificationContext, Peer, RequestContext, RoleServer, SubscriptionContext},
+    task_manager::TaskManager,
+    tool, tool_router,
     transport::streamable_http_server::{
         StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
     },
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use tower_http::cors::CorsLayer;
 
 use crate::{
     auth::auth_middleware,
     config::Config,
+    mrtr::{self, StateCodec},
+    notifications::{NotificationHub, ServerEvent, TICK_INTERVAL, TICKING_RESOURCES},
+    skills::SkillSet,
+    tasks::TaskTool,
     tools::{
         encoding::{
             Base64DecodeParams, Base64EncodeParams, HashSha256Params, JsonParseParams,
@@ -53,6 +75,19 @@ use crate::{
     },
 };
 
+mod protocol_tools;
+
+/// URI of the resource that can only be read after answering a question.
+pub const GATED_RESOURCE_URI: &str = "test://mrtr/gated";
+
+/// How long a client may reuse the tool list, in milliseconds.
+///
+/// Short, because `set_toggle_target_enabled` changes the list at runtime.
+const TOOL_LIST_TTL_MS: u64 = 5_000;
+
+/// How long a client may reuse the prompt list, in milliseconds.
+const PROMPT_LIST_TTL_MS: u64 = 300_000;
+
 /// Build `_meta` for a UI tool linking it to its MCP App resource.
 ///
 /// Sets the new format (`_meta.ui.resourceUri` + `_meta.ui.visibility`) and
@@ -61,13 +96,13 @@ use crate::{
 /// `visibility` controls where the tool appears:
 /// - `"both"` — visible to both the LLM and the UI iframe
 /// - `"app"` — only callable from the iframe, hidden from the LLM
-fn ui_meta(resource_uri: &str, visibility: &str) -> rmcp::model::Meta {
+fn ui_meta(resource_uri: &str, visibility: &str) -> MetaObject {
     debug_assert!(
         visibility == "both" || visibility == "app",
         "Invalid UI visibility: {visibility}"
     );
 
-    let mut meta = rmcp::model::Meta::new();
+    let mut meta = MetaObject::new();
     meta.insert(
         "ui".to_string(),
         serde_json::json!({ "resourceUri": resource_uri, "visibility": visibility }),
@@ -111,6 +146,65 @@ async fn health_check() -> Json<HealthResponse> {
     })
 }
 
+/// What one legacy session asked to be told about.
+///
+/// A session only exists for clients on protocol versions before
+/// `2026-07-28`, and only when the transport keeps sessions. Newer clients
+/// subscribe with `subscriptions/listen`, which carries its own filter.
+#[derive(Debug, Default)]
+struct SessionState {
+    /// Resources the session subscribed to with `resources/subscribe`.
+    subscriptions: Mutex<HashSet<String>>,
+    /// Whether change notifications are already being forwarded to it.
+    forwarding: AtomicBool,
+}
+
+impl SessionState {
+    fn is_subscribed(&self, uri: &str) -> bool {
+        self.subscriptions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(uri)
+    }
+}
+
+/// Why a subscription loop woke up.
+enum Wake {
+    /// The server is shutting down or the subscription ended.
+    Stop,
+    /// Time to announce the self-updating resources.
+    Tick,
+    /// Something published an event.
+    Event(ServerEvent),
+}
+
+/// Wait for the next thing a subscription has to react to.
+async fn next_wake(
+    events: &mut broadcast::Receiver<ServerEvent>,
+    ticker: &mut tokio::time::Interval,
+    stop: impl Future<Output = ()>,
+) -> Wake {
+    tokio::select! {
+        () = stop => Wake::Stop,
+        _ = ticker.tick() => Wake::Tick,
+        event = events.recv() => match event {
+            Ok(event) => Wake::Event(event),
+            // A subscriber that fell behind lost events it cannot get back;
+            // it carries on from the next one.
+            Err(broadcast::error::RecvError::Lagged(_)) => Wake::Tick,
+            Err(broadcast::error::RecvError::Closed) => Wake::Stop,
+        },
+    }
+}
+
+/// An interval that starts one period from now and never bursts to catch up.
+fn tick_interval() -> tokio::time::Interval {
+    let mut ticker =
+        tokio::time::interval_at(tokio::time::Instant::now() + TICK_INTERVAL, TICK_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker
+}
+
 /// The main MCP test server.
 ///
 /// This server provides a comprehensive set of tools, prompts, and resources
@@ -118,11 +212,22 @@ async fn health_check() -> Json<HealthResponse> {
 #[derive(Clone)]
 pub struct McpTestServer {
     config: Config,
-    tool_router: ToolRouter<Self>,
+    /// Shared by every session so a tool disabled at runtime is disabled for all.
+    tool_router: Arc<RwLock<ToolRouter<Self>>>,
     resource_handler: crate::resources::ResourceHandler,
-    log_level: Arc<std::sync::atomic::AtomicU8>,
-    /// Task processor for async long-running operations (MCP Tasks spec).
-    processor: Arc<Mutex<OperationProcessor>>,
+    log_level: Arc<AtomicU8>,
+    /// Background tasks (SEP-2663 tasks extension).
+    tasks: TaskManager,
+    /// Signs the `requestState` of multi round-trip requests (SEP-2322).
+    state_codec: StateCodec,
+    /// Change events for open subscriptions.
+    hub: NotificationHub,
+    skills: SkillSet,
+    started_at: Instant,
+    /// Cancelled when the server shuts down.
+    shutdown: CancellationToken,
+    /// Per-session state; every other field is shared by all sessions.
+    session: Arc<SessionState>,
 }
 
 impl std::fmt::Debug for McpTestServer {
@@ -137,14 +242,87 @@ impl McpTestServer {
     /// Create a new MCP test server with the given configuration.
     #[must_use]
     pub fn new(config: Config) -> Self {
+        let state_codec = StateCodec::new(config.request_state_key.as_deref());
         Self {
             config,
-            tool_router: Self::tool_router(),
+            tool_router: Arc::new(RwLock::new(
+                Self::tool_router() + Self::protocol_tool_router(),
+            )),
             resource_handler: crate::resources::ResourceHandler::new(),
             // Default to Info level (1)
-            log_level: Arc::new(std::sync::atomic::AtomicU8::new(1)),
-            processor: Arc::new(Mutex::new(OperationProcessor::new())),
+            log_level: Arc::new(AtomicU8::new(1)),
+            tasks: TaskManager::new(),
+            state_codec,
+            hub: NotificationHub::new(),
+            skills: SkillSet::new(),
+            started_at: Instant::now(),
+            shutdown: CancellationToken::new(),
+            session: Arc::new(SessionState::default()),
         }
+    }
+
+    /// A handle on the same server for one more session: everything is
+    /// shared except the session's own subscriptions.
+    #[must_use]
+    pub fn for_session(&self) -> Self {
+        Self {
+            session: Arc::new(SessionState::default()),
+            ..self.clone()
+        }
+    }
+
+    /// Build the Streamable HTTP transport configuration.
+    fn transport_config(&self) -> StreamableHttpServerConfig {
+        let transport = &self.config.transport;
+        let config = StreamableHttpServerConfig::default()
+            .with_sse_keep_alive(Some(std::time::Duration::from_secs(15)))
+            .with_sse_retry(Some(std::time::Duration::from_secs(3)))
+            .with_legacy_session_mode(transport.legacy_session_mode)
+            .with_json_response(transport.json_response)
+            .with_stateless_protocol_metadata_required(transport.strict_protocol_metadata)
+            .with_cancellation_token(self.shutdown.child_token());
+        // The SDK only accepts loopback hosts by default. This server usually
+        // runs in a container reached through some other name, so the check
+        // is opt-in.
+        let config = if transport.allowed_hosts.is_empty() {
+            config.disable_allowed_hosts()
+        } else {
+            config.with_allowed_hosts(transport.allowed_hosts.iter().cloned())
+        };
+        if transport.allowed_origins.is_empty() {
+            config
+        } else {
+            config.with_allowed_origins(transport.allowed_origins.iter().cloned())
+        }
+    }
+
+    /// Build the HTTP application: `/health`, the OAuth mock and `/mcp`.
+    pub fn router(&self, public_url: String) -> Router {
+        let server = self.clone();
+        let streamable_http_service = StreamableHttpService::new(
+            move || Ok(server.for_session()),
+            Arc::new(LocalSessionManager::default()),
+            self.transport_config(),
+        );
+
+        // Build protected routes with auth middleware
+        let protected_routes = Router::new()
+            .route_service("/mcp", streamable_http_service)
+            .layer(middleware::from_fn_with_state(
+                self.config.clone(),
+                auth_middleware,
+            ));
+
+        // Build OAuth mock endpoints (public — these ARE the auth provider)
+        let oauth_state = crate::oauth::OAuthState::new(public_url);
+        let oauth_routes = crate::oauth::oauth_router(oauth_state);
+
+        // Build the main router combining public, OAuth, and protected routes
+        Router::new()
+            .route("/health", get(health_check))
+            .merge(oauth_routes)
+            .merge(protected_routes)
+            .layer(CorsLayer::permissive())
     }
 
     /// Run the server, listening on the configured host and port.
@@ -156,74 +334,44 @@ impl McpTestServer {
     /// # Panics
     ///
     /// Panics if the Ctrl+C signal handler cannot be installed.
-    #[allow(clippy::cognitive_complexity)]
     pub async fn run(&self) -> anyhow::Result<()> {
         let addr = std::net::SocketAddr::new(self.config.host, self.config.port);
         tracing::info!(%addr, "Starting MCP Test Server");
-
-        // Create cancellation token for graceful shutdown
-        let ct = CancellationToken::new();
-
-        // Setup Streamable HTTP transport
-        let session_manager = Arc::new(LocalSessionManager::default());
-        let streamable_http_config = StreamableHttpServerConfig {
-            sse_keep_alive: Some(std::time::Duration::from_secs(15)),
-            sse_retry: Some(std::time::Duration::from_secs(3)),
-            stateful_mode: false,
-            json_response: false,
-            cancellation_token: ct.clone(),
-        };
-
-        // Clone self for the service factory closure
-        let server_clone = self.clone();
-        let streamable_http_service = StreamableHttpService::new(
-            move || Ok(server_clone.clone()),
-            session_manager,
-            streamable_http_config,
-        );
-
-        // Build protected routes with auth middleware
-        let protected_routes = Router::new()
-            .route(
-                "/mcp",
-                axum::routing::get_service(streamable_http_service.clone()),
-            )
-            .route(
-                "/mcp",
-                axum::routing::post_service(streamable_http_service.clone()),
-            )
-            .route(
-                "/mcp",
-                axum::routing::delete_service(streamable_http_service),
-            )
-            .layer(middleware::from_fn_with_state(
-                self.config.clone(),
-                auth_middleware,
-            ));
-
-        // Build OAuth mock endpoints (public — these ARE the auth provider)
-        let oauth_state = crate::oauth::OAuthState::new(format!("http://{addr}"));
-        let oauth_routes = crate::oauth::oauth_router(oauth_state);
-
-        // Build the main router combining public, OAuth, and protected routes
-        let app = Router::new()
-            .route("/health", get(health_check))
-            .merge(oauth_routes)
-            .merge(protected_routes)
-            .layer(CorsLayer::permissive());
-
-        // Bind TCP listener
         let listener = tokio::net::TcpListener::bind(addr).await?;
+        self.serve(listener).await
+    }
+
+    /// Serve on an already bound listener until Ctrl+C or [`Self::shutdown`].
+    ///
+    /// Binding the listener yourself (for example on port `0`) means the
+    /// address is known, and connectable, before this is awaited.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the listener's address cannot be read or the
+    /// server encounters a runtime error.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the Ctrl+C signal handler cannot be installed.
+    pub async fn serve(&self, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
+        let addr = listener.local_addr()?;
+        let app = self.router(format!("http://{addr}"));
         tracing::info!(%addr, "Server listening on Streamable HTTP (/mcp) transport");
 
         // Setup graceful shutdown
-        let shutdown_ct = ct.clone();
+        let shutdown_ct = self.shutdown.clone();
         let shutdown = async move {
-            tokio::signal::ctrl_c()
-                .await
-                .expect("Failed to listen for Ctrl+C");
-            tracing::info!("Shutdown signal received, draining connections...");
-            shutdown_ct.cancel();
+            tokio::select! {
+                result = tokio::signal::ctrl_c() => {
+                    result.expect("Failed to listen for Ctrl+C");
+                    tracing::info!("Shutdown signal received, draining connections...");
+                    shutdown_ct.cancel();
+                }
+                () = shutdown_ct.cancelled() => {
+                    tracing::info!("Shutdown requested, draining connections...");
+                }
+            }
         };
 
         // Run the server with graceful shutdown
@@ -231,14 +379,131 @@ impl McpTestServer {
             .with_graceful_shutdown(shutdown)
             .await?;
 
+        self.tasks.shutdown();
         tracing::info!("Server shutdown complete");
         Ok(())
+    }
+
+    /// Ask a running server to stop: open streams end and [`Self::serve`] returns.
+    pub fn shutdown(&self) {
+        self.shutdown.cancel();
     }
 
     /// Get the server configuration.
     #[must_use]
     pub const fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// The codec that signs multi round-trip request state.
+    pub(crate) const fn state_codec(&self) -> &StateCodec {
+        &self.state_codec
+    }
+
+    /// A snapshot of the tool router, for a call that outlives the lock.
+    fn tools(&self) -> ToolRouter<Self> {
+        self.tool_router
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Enable or disable a tool for every client, announcing the change.
+    ///
+    /// Returns whether the tool's state changed.
+    fn set_tool_enabled(&self, name: &'static str, enabled: bool) -> bool {
+        let changed = {
+            let mut router = self
+                .tool_router
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if enabled {
+                router.enable_route(name)
+            } else {
+                router.disable_route(name)
+            }
+        };
+        if changed {
+            self.hub.publish(ServerEvent::ToolsChanged);
+        }
+        changed
+    }
+
+    /// Read the resource that asks for a name before it shows its content.
+    fn read_gated_resource(
+        &self,
+        request: ReadResourceRequestParams,
+    ) -> Result<ReadResourceResponse, McpError> {
+        const SCOPE: &str = "resources/read:test://mrtr/gated";
+
+        let Some(sealed) = request.request_state else {
+            let state = self.state_codec.seal(SCOPE, &request.uri)?;
+            let question = InputRequest::Elicitation(mrtr::name_form_request(
+                "Who is asking for the gated resource?",
+            ));
+            return Ok(mrtr::ask(question, state).into());
+        };
+        self.state_codec.open::<String>(SCOPE, &sealed)?;
+        let response = request
+            .input_responses
+            .and_then(|mut responses| responses.remove(mrtr::ANSWER_KEY))
+            .ok_or_else(|| McpError::invalid_params("inputResponses is missing `answer`", None))?;
+        let contents = ResourceContents::text(
+            format!("Gated content. {}", mrtr::greeting_from_response(&response)),
+            request.uri,
+        );
+        // The content depends on who answered, so it must not be shared.
+        Ok(ReadResourceResult::new(vec![contents])
+            .with_ttl_ms(0)
+            .with_cache_scope(CacheScope::Private)
+            .into())
+    }
+
+    /// Forward change notifications to a legacy session until it goes away.
+    async fn forward_to_session(self, peer: Peer<RoleServer>) {
+        let mut events = self.hub.subscribe();
+        let mut ticker = tick_interval();
+        loop {
+            let wake = next_wake(&mut events, &mut ticker, self.shutdown.cancelled()).await;
+            if peer.is_transport_closed() {
+                return;
+            }
+            let sent = match wake {
+                Wake::Stop => return,
+                Wake::Tick => {
+                    let mut sent = Ok(());
+                    for uri in TICKING_RESOURCES {
+                        if sent.is_ok() && self.session.is_subscribed(uri) {
+                            sent = peer
+                                .notify_resource_updated(ResourceUpdatedNotificationParam::new(
+                                    *uri,
+                                ))
+                                .await;
+                        }
+                    }
+                    sent
+                }
+                Wake::Event(ServerEvent::ToolsChanged) => peer.notify_tool_list_changed().await,
+                Wake::Event(ServerEvent::PromptsChanged) => peer.notify_prompt_list_changed().await,
+                Wake::Event(ServerEvent::ResourcesChanged) => {
+                    peer.notify_resource_list_changed().await
+                }
+                Wake::Event(ServerEvent::ResourceUpdated(uri)) => {
+                    if self.session.is_subscribed(&uri) {
+                        peer.notify_resource_updated(ResourceUpdatedNotificationParam::new(uri))
+                            .await
+                    } else {
+                        Ok(())
+                    }
+                }
+                // Only `subscriptions/listen` streams have a graceful end.
+                Wake::Event(ServerEvent::CloseSubscriptions) => Ok(()),
+            };
+            if let Err(error) = sent {
+                tracing::debug!(%error, "session stopped accepting notifications");
+                return;
+            }
+        }
     }
 }
 
@@ -361,8 +626,15 @@ impl McpTestServer {
     async fn hash_sha256(&self, Parameters(params): Parameters<HashSha256Params>) -> String {
         let mut hasher = Sha256::new();
         hasher.update(params.text.as_bytes());
-        let result = hasher.finalize();
-        format!("{result:x}")
+        hasher
+            .finalize()
+            .iter()
+            .fold(String::with_capacity(64), |mut hex, byte| {
+                use std::fmt::Write;
+                // Writing to a String cannot fail.
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            })
     }
 
     // Utility tools
@@ -448,7 +720,6 @@ impl McpTestServer {
     /// Generate random binary data and return as base64.
     #[tool(description = "Generate random binary data as base64")]
     async fn binary_data(&self, Parameters(params): Parameters<BinaryDataParams>) -> String {
-        use rand::Rng;
         let mut rng = rand::rng();
         let data: Vec<u8> = (0..params.size_bytes).map(|_| rng.random()).collect();
         BASE64.encode(&data)
@@ -627,14 +898,17 @@ impl McpTestServer {
     }
 }
 
-#[tool_handler(router = self.tool_router)]
-#[task_handler(processor = self.processor)]
-// TODO(upstream): remove allow(deprecated) once rmcp-macros publishes fix
-// PR: https://github.com/modelcontextprotocol/rust-sdk/pull/727
-#[allow(deprecated, clippy::significant_drop_tightening)]
+#[expect(
+    deprecated,
+    reason = "logging is deprecated by SEP-2577 but still served to clients on older protocol versions"
+)]
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the SDK declares these handlers async; `async fn` reads better than `future::ready`"
+)]
 impl ServerHandler for McpTestServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_tool_list_changed()
@@ -645,7 +919,6 @@ impl ServerHandler for McpTestServer {
                 .enable_resources_subscribe()
                 .enable_logging()
                 .enable_completions()
-                .enable_tasks()
                 .enable_extensions_with({
                     let mut ext = ExtensionCapabilities::new();
                     ext.insert(
@@ -654,9 +927,10 @@ impl ServerHandler for McpTestServer {
                     );
                     ext
                 })
+                .enable_tasks()
+                .enable_skills_with_directory_read()
                 .build(),
         )
-        .with_protocol_version(ProtocolVersion::LATEST)
         .with_server_info(
             Implementation::new("mcp-test-server", env!("CARGO_PKG_VERSION"))
                 .with_title("MCP Test Server")
@@ -676,69 +950,316 @@ impl ServerHandler for McpTestServer {
         )
     }
 
+    /// Every protocol revision the SDK knows is served, from `2024-11-05`
+    /// (`initialize` handshake) to `2026-07-28` (`server/discover`).
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(ProtocolVersion::KNOWN_VERSIONS)
+    }
+
+    // Tools
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        // A client that declared the tasks extension gets a task handle for
+        // the long-running tools; everyone else gets the result inline.
+        let client_supports_tasks = context
+            .client_capabilities()
+            .is_some_and(|capabilities| capabilities.supports_tasks());
+        if client_supports_tasks
+            && let Some(tool) = TaskTool::parse(&request.name, request.arguments.clone())?
+        {
+            let task = tool.spawn(&self.tasks);
+            return Ok(CreateTaskResult::new(task).into());
+        }
+
+        let router = self.tools();
+        router
+            .call(ToolCallContext::new(self, request, context))
+            .await
+    }
+
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        reject_cursor(request.as_ref())?;
+        Ok(ListToolsResult::with_all_items(self.tools().list_all())
+            .with_ttl_ms(TOOL_LIST_TTL_MS)
+            .with_cache_scope(CacheScope::Public))
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        self.tool_router
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .cloned()
+    }
+
+    // Tasks (SEP-2663)
+
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, McpError> {
+        Ok(GetTaskResult::new(self.tasks.get_task(&request.task_id)?))
+    }
+
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.tasks
+            .update_task(&request.task_id, request.input_responses)
+    }
+
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.tasks.cancel_task(&request.task_id)
+    }
+
+    // Prompts
+
     async fn list_prompts(
         &self,
-        _request: Option<rmcp::model::PaginatedRequestParams>,
-        context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
-    ) -> Result<rmcp::model::ListPromptsResult, rmcp::ErrorData> {
-        self.list_prompts_impl(context)
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, McpError> {
+        reject_cursor(request.as_ref())?;
+        Ok(
+            ListPromptsResult::with_all_items(crate::prompts::templates::get_all_prompts())
+                .with_ttl_ms(PROMPT_LIST_TTL_MS)
+                .with_cache_scope(CacheScope::Public),
+        )
     }
 
     async fn get_prompt(
         &self,
-        request: rmcp::model::GetPromptRequestParams,
-        context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
-    ) -> Result<rmcp::model::GetPromptResult, rmcp::ErrorData> {
-        self.get_prompt_impl(request, context)
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, McpError> {
+        self.get_prompt_impl(request)
     }
+
+    // Resources
 
     async fn list_resources(
         &self,
-        request: Option<rmcp::model::PaginatedRequestParams>,
-        _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
-    ) -> Result<ListResourcesResult, rmcp::ErrorData> {
-        self.resource_handler.list_resources(request)
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        let mut result = self.resource_handler.list_resources(request.as_ref())?;
+        result.resources.push(
+            Resource::new(GATED_RESOURCE_URI, "gated")
+                .with_title("Gated Resource")
+                .with_description(
+                    "Asks who is reading before it returns its content (multi round-trip read)",
+                )
+                .with_mime_type("text/plain"),
+        );
+        result.resources.extend(self.skills.resources());
+        Ok(result)
     }
 
     async fn list_resource_templates(
         &self,
-        request: Option<rmcp::model::PaginatedRequestParams>,
-        _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
-    ) -> Result<ListResourceTemplatesResult, rmcp::ErrorData> {
-        self.resource_handler.list_resource_templates(request)
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, McpError> {
+        self.resource_handler
+            .list_resource_templates(request.as_ref())
     }
 
     async fn read_resource(
         &self,
-        request: rmcp::model::ReadResourceRequestParams,
-        _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
-    ) -> Result<ReadResourceResult, rmcp::ErrorData> {
-        self.resource_handler.read_resource(&request)
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        if request.uri == GATED_RESOURCE_URI {
+            return self.read_gated_resource(request);
+        }
+        if let Some(result) = self.skills.read(&request.uri, self.started_at.elapsed()) {
+            return Ok(result.into());
+        }
+        self.resource_handler
+            .read_resource(&request)
+            .map(Into::into)
     }
 
+    // Subscriptions
+
+    /// Protocol `2026-07-28`: which of the requested notifications this
+    /// server will deliver on a `subscriptions/listen` stream.
+    fn accepted_subscription_filter(
+        &self,
+        requested: &SubscriptionFilter,
+    ) -> Option<SubscriptionFilter> {
+        let mut accepted = requested.supported_by(&self.get_info().capabilities);
+        accepted.resource_subscriptions = accepted
+            .resource_subscriptions
+            .map(|uris| {
+                uris.into_iter()
+                    .filter(|uri| crate::resources::is_subscribable(uri))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|uris| !uris.is_empty());
+        Some(accepted)
+    }
+
+    /// Protocol `2026-07-28`: deliver notifications on one open
+    /// `subscriptions/listen` stream until the client cancels it, the server
+    /// shuts down, or `close_subscriptions` ends it gracefully.
+    async fn listen(&self, context: SubscriptionContext) -> Result<(), McpError> {
+        let accepted = context.accepted().clone();
+        let watches = |uri: &str| {
+            accepted
+                .resource_subscriptions
+                .as_ref()
+                .is_some_and(|uris| uris.iter().any(|watched| watched == uri))
+        };
+        let sink = context.sink();
+        let mut events = self.hub.subscribe();
+        let mut ticker = tick_interval();
+
+        loop {
+            let stop = async {
+                tokio::select! {
+                    () = context.cancelled() => {}
+                    () = self.shutdown.cancelled() => {}
+                }
+            };
+            let sent = match next_wake(&mut events, &mut ticker, stop).await {
+                Wake::Stop | Wake::Event(ServerEvent::CloseSubscriptions) => return Ok(()),
+                Wake::Tick => {
+                    let mut sent = Ok(());
+                    for uri in TICKING_RESOURCES {
+                        if sent.is_ok() && watches(uri) {
+                            sent = sink.notify_resource_updated(*uri).await;
+                        }
+                    }
+                    sent
+                }
+                Wake::Event(ServerEvent::ToolsChanged) if accepted.tools_list_changed.is_some() => {
+                    sink.notify_tool_list_changed().await
+                }
+                Wake::Event(ServerEvent::PromptsChanged)
+                    if accepted.prompts_list_changed.is_some() =>
+                {
+                    sink.notify_prompt_list_changed().await
+                }
+                Wake::Event(ServerEvent::ResourcesChanged)
+                    if accepted.resources_list_changed.is_some() =>
+                {
+                    sink.notify_resource_list_changed().await
+                }
+                Wake::Event(ServerEvent::ResourceUpdated(uri)) if watches(&uri) => {
+                    sink.notify_resource_updated(uri).await
+                }
+                // Not something this subscription asked for.
+                Wake::Event(_) => Ok(()),
+            };
+            if let Err(error) = sent {
+                tracing::debug!(%error, "subscription stopped accepting notifications");
+                return Ok(());
+            }
+        }
+    }
+
+    /// Legacy protocols: remember the subscription for this session.
     async fn subscribe(
         &self,
-        request: rmcp::model::SubscribeRequestParams,
-        _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
-    ) -> Result<(), rmcp::ErrorData> {
-        self.resource_handler.subscribe(&request)
+        request: SubscribeRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.resource_handler.subscribe(&request)?;
+        self.session
+            .subscriptions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(request.uri);
+        Ok(())
     }
 
+    /// Legacy protocols: forget the subscription for this session.
     async fn unsubscribe(
         &self,
-        request: rmcp::model::UnsubscribeRequestParams,
-        _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
-    ) -> Result<(), rmcp::ErrorData> {
-        self.resource_handler.unsubscribe(&request)
+        request: UnsubscribeRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.resource_handler.unsubscribe(&request)?;
+        self.session
+            .subscriptions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&request.uri);
+        Ok(())
     }
+
+    /// Legacy protocols: once the handshake is done, start pushing change
+    /// notifications to the session.
+    async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
+        tracing::info!("client initialized");
+        // Without sessions the connection ends with this notification, so
+        // there is nobody to push to.
+        if !self.config.transport.legacy_session_mode {
+            return;
+        }
+        if !self.session.forwarding.swap(true, Ordering::SeqCst) {
+            tokio::spawn(self.clone().forward_to_session(context.peer));
+        }
+    }
+
+    // Skills (SEP-2640)
+
+    async fn list_skills(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, McpError> {
+        reject_cursor(request.as_ref())?;
+        Ok(self.skills.list())
+    }
+
+    async fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetSkillResult, McpError> {
+        self.skills.get(&request.uri)
+    }
+
+    async fn read_resource_directory(
+        &self,
+        request: ReadResourceDirectoryRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceDirectoryResult, McpError> {
+        if request.cursor.is_some() {
+            return Err(McpError::invalid_params(
+                "this server did not issue a cursor",
+                None,
+            ));
+        }
+        self.skills.read_directory(&request.uri)
+    }
+
+    // Completions and logging
 
     async fn complete(
         &self,
-        request: rmcp::model::CompleteRequestParams,
-        _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
-    ) -> Result<CompleteResult, rmcp::ErrorData> {
+        request: CompleteRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CompleteResult, McpError> {
         // Provide completions based on the reference type and argument
-        let values = match &request.r#ref {
+        let values: Vec<String> = match &request.r#ref {
             Reference::Prompt(prompt_ref) => {
                 // For prompt arguments, provide completions based on the prompt name and argument
                 match (prompt_ref.name.as_str(), request.argument.name.as_str()) {
@@ -783,6 +1304,8 @@ impl ServerHandler for McpTestServer {
                     vec![]
                 }
             }
+            // A reference kind added by a later protocol revision.
+            _ => vec![],
         };
 
         // Filter values based on the argument value prefix if provided
@@ -797,17 +1320,15 @@ impl ServerHandler for McpTestServer {
         };
 
         Ok(CompleteResult::new(CompletionInfo::new(filtered).map_err(
-            |e| rmcp::ErrorData::new(rmcp::model::ErrorCode::INTERNAL_ERROR, e, None),
+            |e| McpError::new(rmcp::model::ErrorCode::INTERNAL_ERROR, e, None),
         )?))
     }
 
     async fn set_level(
         &self,
         request: rmcp::model::SetLevelRequestParams,
-        _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
-    ) -> Result<(), rmcp::ErrorData> {
-        use std::sync::atomic::Ordering;
-
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
         // Map LoggingLevel to u8 for atomic storage
         let level = match request.level {
             rmcp::model::LoggingLevel::Debug => 0,
@@ -1332,7 +1853,7 @@ mod tests {
         let server = test_server();
         let info = server.get_info();
         assert!(
-            info.capabilities.tasks.is_some(),
+            info.capabilities.supports_tasks(),
             "should advertise tasks capability"
         );
     }

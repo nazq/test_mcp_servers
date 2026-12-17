@@ -6,20 +6,10 @@
 #![allow(dead_code)] // Test helpers may not all be used in every test file
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use mcp_test_server::{Config, McpTestServer};
 use tokio::task::JoinHandle;
-
-/// Starting port for tests to avoid conflicts.
-static PORT_COUNTER: AtomicU16 = AtomicU16::new(39000);
-
-/// Get a unique port for testing.
-#[must_use]
-pub fn get_test_port() -> u16 {
-    PORT_COUNTER.fetch_add(1, Ordering::SeqCst)
-}
 
 /// Test server handle that automatically shuts down when dropped.
 ///
@@ -35,6 +25,8 @@ pub fn get_test_port() -> u16 {
 pub struct TestServer {
     /// The socket address the server is bound to.
     pub addr: SocketAddr,
+    /// The server under test, for shutting it down from a test.
+    pub server: McpTestServer,
     handle: JoinHandle<()>,
 }
 
@@ -53,25 +45,30 @@ impl TestServer {
     /// Start a test server with custom configuration.
     ///
     /// Note: The host and port will be overridden to use localhost
-    /// and a unique test port.
+    /// and a port picked by the operating system.
     pub async fn start_with_config(mut config: Config) -> Self {
-        let port = get_test_port();
-        config.host = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
-        config.port = port;
+        // Binding before the server task starts means the port is free of
+        // races and already accepting connections when this returns.
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("Failed to bind a test port");
+        let addr = listener.local_addr().expect("Failed to read test address");
+        config.host = addr.ip();
+        config.port = addr.port();
 
         let server = McpTestServer::new(config);
-        let addr = SocketAddr::new(server.config().host, server.config().port);
-
+        let serving = server.clone();
         let handle = tokio::spawn(async move {
-            if let Err(e) = server.run().await {
+            if let Err(e) = serving.serve(listener).await {
                 tracing::error!("Test server error: {e}");
             }
         });
 
-        // Give server time to start
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        Self { addr, handle }
+        Self {
+            addr,
+            server,
+            handle,
+        }
     }
 
     /// Get the base URL for this test server.

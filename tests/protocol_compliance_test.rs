@@ -88,11 +88,7 @@ mod prompts_compliance {
         for msg in &result {
             let role = &msg.role;
             assert!(
-                matches!(
-                    role,
-                    rmcp::model::PromptMessageRole::User
-                        | rmcp::model::PromptMessageRole::Assistant
-                ),
+                matches!(role, rmcp::model::Role::User | rmcp::model::Role::Assistant),
                 "Message role must be 'user' or 'assistant'"
             );
         }
@@ -104,6 +100,13 @@ mod prompts_compliance {
         let prompts = get_all_prompts();
 
         for prompt in &prompts {
+            // `mrtr_greeting` leaves `name` optional on purpose: it asks for
+            // the name with an input request when the argument is missing.
+            if prompt.name == "mrtr_greeting" {
+                let name = &prompt.arguments.as_ref().unwrap()[0];
+                assert_eq!(name.required, Some(false));
+                continue;
+            }
             if let Some(args) = &prompt.arguments {
                 for arg in args {
                     // Required arguments should have required field set
@@ -199,6 +202,7 @@ mod resources_compliance {
                             "Blob should be valid base64 for {uri}"
                         );
                     }
+                    other => panic!("Unexpected content kind for {uri}: {other:?}"),
                 }
             }
         }
@@ -270,6 +274,7 @@ mod resources_compliance {
                 | rmcp::model::ResourceContents::BlobResourceContents { uri, mime_type, .. } => {
                     (uri, mime_type)
                 }
+                other => panic!("Unexpected content kind: {other:?}"),
             };
             assert!(!uri.is_empty(), "Content URI should not be empty");
             assert!(mime_type.is_some(), "Content should have mimeType");
@@ -490,7 +495,7 @@ mod pagination_compliance {
         assert!(result.is_ok());
 
         // Should accept Some cursor (even if not used)
-        let result = handler.list_resources(Some(PaginatedRequestParams::default()));
+        let result = handler.list_resources(Some(&PaginatedRequestParams::default()));
         assert!(result.is_ok());
     }
 

@@ -15,21 +15,25 @@ Use cases:
 - **CI/CD pipelines** for MCP client libraries
 - **Local development** when building MCP clients
 - **MCP Apps testing** — verify your host renders interactive tool UIs via `_meta.ui.resourceUri`
-- **Protocol compliance verification** against the MCP 2025-11-25 specification
+- **Protocol compliance verification** against the MCP 2026-07-28 specification and every earlier revision
 
 The server is containerized and designed to be ephemeral—spin it up, run your tests, tear it down.
 
 ## Features
 
-- **Full MCP 2025-11-25 specification compliance** (rmcp 1.x SDK)
+- **MCP 2026-07-28 and earlier** (rmcp 3.x SDK) — stateless `server/discover` clients and `initialize`-handshake clients back to 2024-11-05 are served side by side
 - **Streamable HTTP transport** (`/mcp` endpoint)
 - **OAuth 2.1 mock endpoints** — full RFC 9728/8414/7591 discovery, DCR, PKCE, and token exchange
-- **MCP Tasks support** — async long-running operations with cancellation
+- **Tasks extension** (SEP-2663) — long-running tools return a task to poll, cancel, or answer mid-flight
+- **Multi round-trip requests** (SEP-2322) — tools, a prompt and a resource that ask for input with signed `requestState`
+- **Subscriptions** (SEP-2575) — `subscriptions/listen` streams, plus `resources/subscribe` for legacy sessions
+- **Skills extension** (SEP-2640) — `skills/list`, `skills/get` and a browsable `skill://` resource tree
+- **Cache hints** (SEP-2549), **any-JSON structured output** (SEP-2106), **header-mirrored arguments** (SEP-2243), **resource-not-found errors** (SEP-2164) and W3C trace context
 - **[MCP Apps](https://modelcontextprotocol.io/docs/extensions/apps) support** — 7 interactive UI tools with `_meta.ui.resourceUri`, served via `resources/read`
 - **API key authentication** with constant-time comparison
-- **33 tools** for comprehensive testing (math, string, encoding, utility, testing, tasks, MCP Apps)
+- **54 tools** for comprehensive testing (math, string, encoding, utility, testing, tasks, protocol features, MCP Apps)
 - **14 resources** (static, dynamic, and `ui://` app resources) with subscription support
-- **5 prompts** with argument validation
+- **7 prompts** with argument validation, multimodal content and an interactive prompt
 - **Auto-completion** for prompt arguments and resource URIs
 - **Logging level control** via MCP protocol
 
@@ -59,6 +63,12 @@ All configuration is done via environment variables:
 | `MCP_PORT` | `3000` | Server listen port |
 | `MCP_API_KEY` | (none) | If set, requires `Authorization: Bearer <key>` header |
 | `MCP_LOG_LEVEL` | `info` | Logging level: `trace`, `debug`, `info`, `warn`, `error` |
+| `MCP_LEGACY_SESSIONS` | `false` | Keep `Mcp-Session-Id` sessions for clients on protocol versions before 2026-07-28. Needed for server-to-client requests (legacy elicitation) and `resources/subscribe` notifications |
+| `MCP_JSON_RESPONSE` | `false` | Answer simple requests with `application/json` instead of an SSE stream |
+| `MCP_STRICT_PROTOCOL_METADATA` | `false` | Reject 2026-07-28 requests that lack the per-request protocol metadata |
+| `MCP_ALLOWED_HOSTS` | (any) | Comma-separated `Host` allow-list. Empty accepts any host, which suits containers |
+| `MCP_ALLOWED_ORIGINS` | (localhost) | Comma-separated `Origin` allow-list, replacing the built-in localhost rule |
+| `MCP_REQUEST_STATE_KEY` | (random) | Secret that signs multi round-trip `requestState`. Set it to keep state valid across restarts or replicas |
 
 ## Endpoints
 
@@ -79,7 +89,7 @@ All configuration is done via environment variables:
 
 ## Tools
 
-The server provides 33 tools organized by category:
+The server provides 54 tools organized by category:
 
 ### Math Tools
 | Tool | Description |
@@ -129,13 +139,32 @@ The server provides 33 tools organized by category:
 
 ### Task Tools (MCP Tasks)
 
-These tools support the [MCP Tasks](https://modelcontextprotocol.io/specification/2025-11-25/server/tasks) extension for async long-running operations. When called via `enqueue_task`, they run in the background and clients poll for status and results.
+These tools exercise the tasks extension (`io.modelcontextprotocol/tasks`, SEP-2663). A client that declares the extension gets a task back from `tools/call` and drives it with `tasks/get`, `tasks/update` and `tasks/cancel`; any other client gets the result inline.
 
 | Tool | Description |
 |------|-------------|
 | `task_slow_compute` | Simulate a slow computation (default: 5s), supports cancellation |
 | `task_cancellable` | Long-running cancellable operation (default: 30s) |
 | `task_fail` | Task that fails after a delay (default: 2s) with custom error |
+| `task_input` | Task that asks for a name while it runs (`input_required`, answered with `tasks/update`) |
+
+### Protocol Feature Tools
+
+| Tool | Description |
+|------|-------------|
+| `elicit_form` | Ask for a name with a form: an input request on 2026-07-28, `elicitation/create` in a legacy session |
+| `elicit_url` | URL-mode elicitation, adaptive in the same way |
+| `mrtr_multi_round` | One question per round, answers carried in signed `requestState` |
+| `mrtr_state_only` | Retry rounds with `requestState` and no input requests |
+| `mrtr_multi_request` | One round asking for a form, a sampling message and the roots list together |
+| `structured_weather` / `structured_list` / `structured_scalar` | Structured output as an object, an array and a number |
+| `region_echo` | Argument annotated with `x-mcp-header`, mirrored as `Mcp-Param-Region` |
+| `request_info` | Reports protocol version, lifecycle, client identity and capabilities, trace context and MCP headers as the server saw them |
+| `progress_steps` | Sends `notifications/progress` for each step |
+| `multi_content` | Text, image, audio, resource link and embedded resource in one result |
+| `notify_list_changed` / `touch_resource` | Push `list_changed` and `resources/updated` to open subscriptions |
+| `set_toggle_target_enabled` / `toggle_target` | Disable and re-enable a tool at runtime |
+| `close_subscriptions` | End every `subscriptions/listen` stream gracefully |
 
 ### MCP App Tools
 
@@ -244,11 +273,13 @@ The server validates `Origin` headers to prevent DNS rebinding attacks. Allowed 
 - `https://localhost:*`
 - Requests without `Origin` header (non-browser clients)
 
+Set `MCP_ALLOWED_ORIGINS` to replace this list, and `MCP_ALLOWED_HOSTS` to also validate the `Host` header.
+
 ## Development
 
 ### Requirements
 
-- Rust 1.88+ (edition 2024)
+- Rust 1.100+ (edition 2024); `rust-toolchain.toml` pins the exact compiler
 - Docker (optional, for containerized builds)
 
 ### Building
