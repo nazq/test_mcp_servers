@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-12-17
+
+### Features
+
+- Upgrade rmcp SDK to 3.x and exercise its new capabilities ([#60](https://github.com/nazq/test_mcp_servers/pull/60)) **BREAKING**
+
+
 ## [3.0.0] - 2026-03-06
 
 ### Documentation
