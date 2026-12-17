@@ -101,3 +101,15 @@ const fn default_fail_duration() -> u64 {
 fn default_fail_message() -> String {
     "Task failed as expected".to_string()
 }
+
+/// Parameters for `task_input` — a task that asks the client a question while it runs.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskInputParams {
+    /// Question shown to the user (default: "What is your name?")
+    #[serde(default = "default_input_message")]
+    pub message: String,
+}
+
+fn default_input_message() -> String {
+    "What is your name?".to_string()
+}

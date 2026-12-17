@@ -13,15 +13,20 @@
 //!
 //! # Features
 //!
-//! - Full MCP 2025-11-25 specification compliance (rmcp 1.x SDK)
+//! - MCP 2026-07-28 (stateless, `server/discover`) and every earlier revision back to
+//!   2024-11-05 (`initialize` handshake), on the rmcp 3.x SDK
 //! - Streamable HTTP transport (`/mcp` endpoint)
 //! - API key authentication via `Authorization: Bearer` header
 //! - OAuth 2.1 mock endpoints for testing client authentication flows
-//! - 33 tools for testing (math, string, encoding, utility, testing, tasks, UI)
-//! - MCP Tasks support for async long-running operations
+//! - 54 tools for testing (math, string, encoding, utility, testing, tasks, UI, protocol)
+//! - Tasks extension: long-running tools return a task to poll, cancel or answer
+//! - Multi round-trip requests: tools, a prompt and a resource that ask for input
+//! - `subscriptions/listen` streams and legacy `resources/subscribe` notifications
+//! - Skills extension with a browsable `skill://` resource tree
+//! - Cache hints, structured output of any JSON type, header-mirrored arguments
 //! - 11 resources (static, dynamic, and MCP App UI) with subscription support
 //! - 7 MCP App interactive UI tools with CDN fallbacks
-//! - 5 prompts with argument validation
+//! - 7 prompts with argument validation
 //! - Auto-completion for prompt arguments
 //! - Logging level control
 //!
@@ -63,10 +68,14 @@ pub mod auth;
 pub mod config;
 pub mod error;
 pub mod icons;
+pub mod mrtr;
+pub mod notifications;
 pub mod oauth;
 pub mod prompts;
 pub mod resources;
 pub mod server;
+pub mod skills;
+pub mod tasks;
 pub mod tools;
 
 pub use config::Config;

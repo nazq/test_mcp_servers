@@ -1,18 +1,13 @@
 //! Prompt implementations for the MCP test server.
-//!
-//! Note: The `ServerHandler` trait from rmcp requires `Result` return types for all methods,
-//! even when the implementation cannot fail. This is a trait requirement, not a design choice.
-
-// ServerHandler trait requires Result return type even when implementation cannot fail
-#![allow(clippy::unnecessary_wraps)]
 
 pub mod templates;
 
-use crate::server::McpTestServer;
+use crate::{mrtr, server::McpTestServer};
 use rmcp::{
     ErrorData as McpError,
-    model::{GetPromptRequestParams, GetPromptResult, ListPromptsResult, PromptMessage},
-    service::{RequestContext, RoleServer},
+    model::{
+        GetPromptRequestParams, GetPromptResponse, GetPromptResult, InputRequest, PromptMessage,
+    },
 };
 use std::collections::HashMap;
 
@@ -23,7 +18,7 @@ use std::collections::HashMap;
 pub fn convert_json_args(
     args: Option<rmcp::serde_json::Map<String, rmcp::serde_json::Value>>,
 ) -> HashMap<String, String> {
-    args.map(|args| {
+    args.map_or_default(|args| {
         args.into_iter()
             .map(|(k, v)| {
                 let value = v
@@ -33,7 +28,6 @@ pub fn convert_json_args(
             })
             .collect()
     })
-    .unwrap_or_default()
 }
 
 /// Get a prompt by name with the given arguments.
@@ -57,42 +51,45 @@ pub fn get_prompt_by_name<S: std::hash::BuildHasher>(
 }
 
 impl McpTestServer {
-    /// List all available prompts.
-    ///
-    /// Note: `&self` is required by the `ServerHandler` trait interface, even though
-    /// this method doesn't use instance state. Returns `Result` for MCP protocol consistency.
-    pub(crate) fn list_prompts_impl(
-        &self,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<ListPromptsResult, McpError> {
-        let _ = self; // Required by ServerHandler trait
-        let prompts = templates::get_all_prompts();
-
-        Ok(ListPromptsResult {
-            prompts,
-            next_cursor: None,
-            meta: None,
-        })
-    }
-
     /// Get a specific prompt with substituted arguments.
     ///
-    /// Note: `&self` is required by the `ServerHandler` trait interface, even though
-    /// this method doesn't use instance state.
+    /// The `mrtr_greeting` prompt asks for its `name` argument when it was
+    /// left out: the first call returns an input request, the retry carries
+    /// the answer (multi round-trip request, protocol `2026-07-28`).
     pub(crate) fn get_prompt_impl(
         &self,
         request: GetPromptRequestParams,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<GetPromptResult, McpError> {
-        let _ = self; // Required by ServerHandler trait
-        let arguments = convert_json_args(request.arguments);
+    ) -> Result<GetPromptResponse, McpError> {
+        const SCOPE: &str = "prompts/get:mrtr_greeting";
+
+        let mut arguments = convert_json_args(request.arguments);
+
+        if request.name == templates::MRTR_GREETING_PROMPT && !arguments.contains_key("name") {
+            let Some(sealed) = request.request_state else {
+                let state = self.state_codec().seal(SCOPE, &request.name)?;
+                let question =
+                    InputRequest::Elicitation(mrtr::name_form_request("Who should be greeted?"));
+                return Ok(mrtr::ask(question, state).into());
+            };
+            self.state_codec().open::<String>(SCOPE, &sealed)?;
+            let name = request
+                .input_responses
+                .as_ref()
+                .and_then(|responses| responses.get(mrtr::ANSWER_KEY))
+                .and_then(|response| response["content"]["name"].as_str())
+                .ok_or_else(|| {
+                    McpError::invalid_params("The request for a name was not accepted", None)
+                })?;
+            arguments.insert("name".to_owned(), name.to_owned());
+        }
+
         let (messages, description) = get_prompt_by_name(&request.name, &arguments)?;
 
         let mut result = GetPromptResult::new(messages);
         if let Some(desc) = description {
             result = result.with_description(desc);
         }
-        Ok(result)
+        Ok(result.into())
     }
 }
 
@@ -127,7 +124,7 @@ mod tests {
         let mut args = HashMap::new();
         args.insert("name".to_string(), "Test".to_string());
         let (messages, description) = get_prompt_by_name("greeting", &args).unwrap();
-        assert!(!messages.is_empty());
+        assert_ne!(messages.len(), 0);
         assert!(description.is_some());
     }
 
@@ -137,7 +134,7 @@ mod tests {
         args.insert("code".to_string(), "fn main() {}".to_string());
         args.insert("language".to_string(), "rust".to_string());
         let (messages, description) = get_prompt_by_name("code_review", &args).unwrap();
-        assert!(!messages.is_empty());
+        assert_ne!(messages.len(), 0);
         assert!(description.is_some());
     }
 

@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use mcp_test_server::prompts::templates::{generate_prompt, get_all_prompts};
 
 #[test]
-fn test_get_all_prompts_returns_five_prompts() {
+fn test_get_all_prompts_returns_every_prompt() {
     let prompts = get_all_prompts();
-    assert_eq!(prompts.len(), 5);
+    assert_eq!(prompts.len(), 7);
 
     let names: Vec<&str> = prompts.iter().map(|p| p.name.as_str()).collect();
     assert!(names.contains(&"greeting"));
@@ -15,6 +15,36 @@ fn test_get_all_prompts_returns_five_prompts() {
     assert!(names.contains(&"summarize"));
     assert!(names.contains(&"translate"));
     assert!(names.contains(&"with_resource"));
+    assert!(names.contains(&"multimodal"));
+    assert!(names.contains(&"mrtr_greeting"));
+}
+
+#[test]
+fn test_multimodal_prompt_has_every_content_type() {
+    use rmcp::model::ContentBlock;
+
+    let result = generate_prompt("multimodal", &HashMap::new()).unwrap();
+    let has = |wanted: fn(&ContentBlock) -> bool| result.iter().any(|m| wanted(&m.content));
+
+    assert!(has(|c| matches!(c, ContentBlock::Text(_))));
+    assert!(has(|c| matches!(c, ContentBlock::Image(_))));
+    assert!(has(|c| matches!(c, ContentBlock::Audio(_))));
+    assert!(has(|c| matches!(c, ContentBlock::ResourceLink(_))));
+    assert!(has(|c| matches!(c, ContentBlock::Resource(_))));
+}
+
+#[test]
+fn test_mrtr_greeting_prompt_with_name_argument() {
+    let mut args = HashMap::new();
+    args.insert("name".to_string(), "Grace".to_string());
+
+    let result = generate_prompt("mrtr_greeting", &args).unwrap();
+    match &result[0].content {
+        rmcp::model::ContentBlock::Text(rmcp::model::TextContent { text, .. }) => {
+            assert_eq!(text, "Hello, Grace!");
+        }
+        _ => panic!("Expected text content"),
+    }
 }
 
 #[test]
@@ -26,7 +56,7 @@ fn test_greeting_prompt() {
     assert_eq!(result.len(), 1);
 
     match &result[0].content {
-        rmcp::model::PromptMessageContent::Text { text } => {
+        rmcp::model::ContentBlock::Text(rmcp::model::TextContent { text, .. }) => {
             assert!(text.contains("Alice"));
         }
         _ => panic!("Expected text content"),
@@ -52,7 +82,7 @@ fn test_code_review_prompt() {
 
     // First message should contain the code
     match &result[0].content {
-        rmcp::model::PromptMessageContent::Text { text } => {
+        rmcp::model::ContentBlock::Text(rmcp::model::TextContent { text, .. }) => {
             assert!(text.contains("fn main()"));
             assert!(text.contains("rust"));
         }
@@ -90,7 +120,7 @@ fn test_summarize_prompt() {
     assert_eq!(result.len(), 1);
 
     match &result[0].content {
-        rmcp::model::PromptMessageContent::Text { text } => {
+        rmcp::model::ContentBlock::Text(rmcp::model::TextContent { text, .. }) => {
             assert!(text.contains("summarize"));
             assert!(text.contains("This is a long text"));
         }
@@ -108,7 +138,7 @@ fn test_translate_prompt() {
     assert_eq!(result.len(), 1);
 
     match &result[0].content {
-        rmcp::model::PromptMessageContent::Text { text } => {
+        rmcp::model::ContentBlock::Text(rmcp::model::TextContent { text, .. }) => {
             assert!(text.contains("Hello world"));
             assert!(text.contains("Spanish"));
         }
@@ -124,7 +154,7 @@ fn test_with_resource_prompt() {
     assert_eq!(result.len(), 2); // User message + Assistant response
 
     match &result[0].content {
-        rmcp::model::PromptMessageContent::Text { text } => {
+        rmcp::model::ContentBlock::Text(rmcp::model::TextContent { text, .. }) => {
             assert!(text.contains("test://static/config"));
         }
         _ => panic!("Expected text content"),

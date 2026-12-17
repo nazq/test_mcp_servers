@@ -1,4 +1,4 @@
-FROM rust:1.93-alpine AS builder
+FROM rust:1.100-alpine AS builder
 
 WORKDIR /app
 
@@ -16,6 +16,7 @@ RUN mkdir src && \
 # Copy actual source and rebuild
 COPY src ./src
 COPY ui_templates ./ui_templates
+COPY skills ./skills
 RUN touch src/main.rs && cargo build --release
 
 FROM alpine:3.23

@@ -1,21 +1,17 @@
 //! Static resources: hello.txt, data.json, image.png, large.txt.
 
-use rmcp::model::{AnnotateAble, RawResource, Resource, ResourceContents};
+use rmcp::model::{Resource, ResourceContents};
+
+/// A 1x1 transparent PNG, base64 encoded.
+pub const IMAGE_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
 /// Get the hello.txt static resource.
 #[must_use]
 pub fn get_hello_resource() -> Resource {
-    RawResource {
-        uri: "test://static/hello.txt".to_string(),
-        name: "hello.txt".to_string(),
-        title: None,
-        description: Some("A simple hello world text file".to_string()),
-        mime_type: Some("text/plain".to_string()),
-        size: Some(13),
-        icons: None,
-        meta: None,
-    }
-    .no_annotation()
+    Resource::new("test://static/hello.txt", "hello.txt")
+        .with_description("A simple hello world text file")
+        .with_mime_type("text/plain")
+        .with_size(13)
 }
 
 /// Get the hello.txt content.
@@ -32,17 +28,10 @@ pub fn get_hello_content() -> ResourceContents {
 /// Get the data.json static resource.
 #[must_use]
 pub fn get_data_json_resource() -> Resource {
-    RawResource {
-        uri: "test://static/data.json".to_string(),
-        name: "data.json".to_string(),
-        title: None,
-        description: Some("Sample JSON data".to_string()),
-        mime_type: Some("application/json".to_string()),
-        size: Some(49),
-        icons: None,
-        meta: None,
-    }
-    .no_annotation()
+    Resource::new("test://static/data.json", "data.json")
+        .with_description("Sample JSON data")
+        .with_mime_type("application/json")
+        .with_size(49)
 }
 
 /// Get the data.json content.
@@ -59,30 +48,20 @@ pub fn get_data_json_content() -> ResourceContents {
 /// Get the image.png static resource.
 #[must_use]
 pub fn get_image_png_resource() -> Resource {
-    RawResource {
-        uri: "test://static/image.png".to_string(),
-        name: "image.png".to_string(),
-        title: None,
-        description: Some("A 1x1 pixel PNG image".to_string()),
-        mime_type: Some("image/png".to_string()),
-        size: Some(68),
-        icons: None,
-        meta: None,
-    }
-    .no_annotation()
+    Resource::new("test://static/image.png", "image.png")
+        .with_description("A 1x1 pixel PNG image")
+        .with_mime_type("image/png")
+        .with_size(68)
 }
 
 /// Get the image.png content.
 /// This is a base64-encoded 1x1 transparent PNG.
 #[must_use]
 pub fn get_image_png_content() -> ResourceContents {
-    // 1x1 transparent PNG in base64
-    let base64_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
-
     ResourceContents::BlobResourceContents {
         uri: "test://static/image.png".to_string(),
         mime_type: Some("image/png".to_string()),
-        blob: base64_png.to_string(),
+        blob: IMAGE_PNG_BASE64.to_string(),
         meta: None,
     }
 }
@@ -90,17 +69,10 @@ pub fn get_image_png_content() -> ResourceContents {
 /// Get the large.txt static resource.
 #[must_use]
 pub fn get_large_txt_resource() -> Resource {
-    RawResource {
-        uri: "test://static/large.txt".to_string(),
-        name: "large.txt".to_string(),
-        title: None,
-        description: Some("A large text file for pagination testing (10KB+)".to_string()),
-        mime_type: Some("text/plain".to_string()),
-        size: Some(11_100),
-        icons: None,
-        meta: None,
-    }
-    .no_annotation()
+    Resource::new("test://static/large.txt", "large.txt")
+        .with_description("A large text file for pagination testing (10KB+)")
+        .with_mime_type("text/plain")
+        .with_size(11_100)
 }
 
 /// Get the large.txt content.
@@ -133,17 +105,10 @@ const MCP_APP_MIME_TYPE: &str = "text/html;profile=mcp-app";
 /// Get the button app UI resource.
 #[must_use]
 pub fn get_button_app_resource() -> Resource {
-    RawResource {
-        uri: "ui://button/app.html".to_string(),
-        name: "button-app".to_string(),
-        title: Some("Button App".to_string()),
-        description: Some("Interactive button that calls the echo tool".to_string()),
-        mime_type: Some(MCP_APP_MIME_TYPE.to_string()),
-        size: None,
-        icons: None,
-        meta: None,
-    }
-    .no_annotation()
+    Resource::new("ui://button/app.html", "button-app")
+        .with_title("Button App")
+        .with_description("Interactive button that calls the echo tool")
+        .with_mime_type(MCP_APP_MIME_TYPE)
 }
 
 /// Get the button app HTML content with the MCP App shim inlined.
@@ -162,17 +127,10 @@ pub fn get_button_app_content() -> ResourceContents {
 /// Get the form app UI resource.
 #[must_use]
 pub fn get_form_app_resource() -> Resource {
-    RawResource {
-        uri: "ui://form/app.html".to_string(),
-        name: "form-app".to_string(),
-        title: Some("Form App".to_string()),
-        description: Some("Interactive form that calls the concat tool".to_string()),
-        mime_type: Some(MCP_APP_MIME_TYPE.to_string()),
-        size: None,
-        icons: None,
-        meta: None,
-    }
-    .no_annotation()
+    Resource::new("ui://form/app.html", "form-app")
+        .with_title("Form App")
+        .with_description("Interactive form that calls the concat tool")
+        .with_mime_type(MCP_APP_MIME_TYPE)
 }
 
 /// Get the form app HTML content with the MCP App shim inlined.
@@ -191,17 +149,10 @@ pub fn get_form_app_content() -> ResourceContents {
 /// Get the carousel app UI resource.
 #[must_use]
 pub fn get_carousel_app_resource() -> Resource {
-    RawResource {
-        uri: "ui://carousel/app.html".to_string(),
-        name: "carousel-app".to_string(),
-        title: Some("Carousel App".to_string()),
-        description: Some("Interactive carousel with 3 cards that call the echo tool".to_string()),
-        mime_type: Some(MCP_APP_MIME_TYPE.to_string()),
-        size: None,
-        icons: None,
-        meta: None,
-    }
-    .no_annotation()
+    Resource::new("ui://carousel/app.html", "carousel-app")
+        .with_title("Carousel App")
+        .with_description("Interactive carousel with 3 cards that call the echo tool")
+        .with_mime_type(MCP_APP_MIME_TYPE)
 }
 
 /// Get the carousel app HTML content with the MCP App shim inlined.
@@ -220,20 +171,12 @@ pub fn get_carousel_app_content() -> ResourceContents {
 /// Get the internal-only app UI resource.
 #[must_use]
 pub fn get_internal_only_app_resource() -> Resource {
-    RawResource {
-        uri: "ui://internal_only/app.html".to_string(),
-        name: "internal-only-app".to_string(),
-        title: Some("Internal Only App".to_string()),
-        description: Some(
-            "App-only tool that should not appear in LLM tool list (tests visibility filtering)"
-                .to_string(),
-        ),
-        mime_type: Some(MCP_APP_MIME_TYPE.to_string()),
-        size: None,
-        icons: None,
-        meta: None,
-    }
-    .no_annotation()
+    Resource::new("ui://internal_only/app.html", "internal-only-app")
+        .with_title("Internal Only App")
+        .with_description(
+            "App-only tool that should not appear in LLM tool list (tests visibility filtering)",
+        )
+        .with_mime_type(MCP_APP_MIME_TYPE)
 }
 
 /// Get the internal-only app HTML content with the MCP App shim inlined.
@@ -253,19 +196,10 @@ pub fn get_internal_only_app_content() -> ResourceContents {
 /// Get the dashboard app UI resource.
 #[must_use]
 pub fn get_dashboard_app_resource() -> Resource {
-    RawResource {
-        uri: "ui://dashboard/app.html".to_string(),
-        name: "dashboard-app".to_string(),
-        title: Some("Dashboard App".to_string()),
-        description: Some(
-            "Interactive dashboard with Chart.js charts and tool call metrics".to_string(),
-        ),
-        mime_type: Some(MCP_APP_MIME_TYPE.to_string()),
-        size: None,
-        icons: None,
-        meta: None,
-    }
-    .no_annotation()
+    Resource::new("ui://dashboard/app.html", "dashboard-app")
+        .with_title("Dashboard App")
+        .with_description("Interactive dashboard with Chart.js charts and tool call metrics")
+        .with_mime_type(MCP_APP_MIME_TYPE)
 }
 
 /// Get the dashboard app HTML content with the MCP App shim inlined.
@@ -285,19 +219,10 @@ pub fn get_dashboard_app_content() -> ResourceContents {
 /// Get the data table app UI resource.
 #[must_use]
 pub fn get_data_table_app_resource() -> Resource {
-    RawResource {
-        uri: "ui://data_table/app.html".to_string(),
-        name: "data-table-app".to_string(),
-        title: Some("Data Table App".to_string()),
-        description: Some(
-            "Filterable tool registry table with Tabulator.js and vanilla fallback".to_string(),
-        ),
-        mime_type: Some(MCP_APP_MIME_TYPE.to_string()),
-        size: None,
-        icons: None,
-        meta: None,
-    }
-    .no_annotation()
+    Resource::new("ui://data_table/app.html", "data-table-app")
+        .with_title("Data Table App")
+        .with_description("Filterable tool registry table with Tabulator.js and vanilla fallback")
+        .with_mime_type(MCP_APP_MIME_TYPE)
 }
 
 /// Get the data table app HTML content with the MCP App shim inlined.
@@ -317,19 +242,10 @@ pub fn get_data_table_app_content() -> ResourceContents {
 /// Get the pipeline app UI resource.
 #[must_use]
 pub fn get_pipeline_app_resource() -> Resource {
-    RawResource {
-        uri: "ui://pipeline/app.html".to_string(),
-        name: "pipeline-app".to_string(),
-        title: Some("Pipeline Visualizer App".to_string()),
-        description: Some(
-            "Interactive ETL pipeline visualizer with stage-by-stage execution".to_string(),
-        ),
-        mime_type: Some(MCP_APP_MIME_TYPE.to_string()),
-        size: None,
-        icons: None,
-        meta: None,
-    }
-    .no_annotation()
+    Resource::new("ui://pipeline/app.html", "pipeline-app")
+        .with_title("Pipeline Visualizer App")
+        .with_description("Interactive ETL pipeline visualizer with stage-by-stage execution")
+        .with_mime_type(MCP_APP_MIME_TYPE)
 }
 
 /// Get the pipeline app HTML content with the MCP App shim inlined.

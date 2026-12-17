@@ -21,12 +21,12 @@ The project uses three GitHub Actions workflows:
    - Fast feedback on formatting issues
 
 2. **Clippy Lints** (`clippy`)
-   - Runs on Rust 1.88.0 (MSRV) and stable
+   - Runs on the toolchain pinned in `rust-toolchain.toml`
    - All warnings treated as errors
    - Checks all targets and features
 
 3. **Test Suite** (`test`)
-   - Runs on Rust 1.88.0 (MSRV) and stable
+   - Runs on the toolchain pinned in `rust-toolchain.toml`
    - Executes all tests with all features enabled
    - Uses cargo caching for faster builds
 

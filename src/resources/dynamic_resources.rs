@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Utc;
-use rmcp::model::{AnnotateAble, RawResource, Resource, ResourceContents};
+use rmcp::model::{Resource, ResourceContents};
 
 /// Counter state for the counter resource.
 /// This is shared across all reads and increments on each access.
@@ -36,17 +36,10 @@ impl Default for CounterState {
 /// Get the counter dynamic resource.
 #[must_use]
 pub fn get_counter_resource() -> Resource {
-    RawResource {
-        uri: "test://dynamic/counter".to_string(),
-        name: "counter".to_string(),
-        title: Some("Incrementing Counter".to_string()),
-        description: Some("A counter that increments on each read".to_string()),
-        mime_type: Some("text/plain".to_string()),
-        size: None,
-        icons: None,
-        meta: None,
-    }
-    .no_annotation()
+    Resource::new("test://dynamic/counter", "counter")
+        .with_title("Incrementing Counter")
+        .with_description("A counter that increments on each read")
+        .with_mime_type("text/plain")
 }
 
 /// Get the counter content with the given value.
@@ -63,17 +56,10 @@ pub fn get_counter_content(value: u64) -> ResourceContents {
 /// Get the timestamp dynamic resource.
 #[must_use]
 pub fn get_timestamp_resource() -> Resource {
-    RawResource {
-        uri: "test://dynamic/timestamp".to_string(),
-        name: "timestamp".to_string(),
-        title: Some("Current Timestamp".to_string()),
-        description: Some("Current UTC timestamp".to_string()),
-        mime_type: Some("text/plain".to_string()),
-        size: None,
-        icons: None,
-        meta: None,
-    }
-    .no_annotation()
+    Resource::new("test://dynamic/timestamp", "timestamp")
+        .with_title("Current Timestamp")
+        .with_description("Current UTC timestamp")
+        .with_mime_type("text/plain")
 }
 
 /// Get the timestamp content with current time.
@@ -91,23 +77,16 @@ pub fn get_timestamp_content() -> ResourceContents {
 /// Get the random dynamic resource.
 #[must_use]
 pub fn get_random_resource() -> Resource {
-    RawResource {
-        uri: "test://dynamic/random".to_string(),
-        name: "random".to_string(),
-        title: Some("Random Data".to_string()),
-        description: Some("Random data for subscription testing".to_string()),
-        mime_type: Some("text/plain".to_string()),
-        size: None,
-        icons: None,
-        meta: None,
-    }
-    .no_annotation()
+    Resource::new("test://dynamic/random", "random")
+        .with_title("Random Data")
+        .with_description("Random data for subscription testing")
+        .with_mime_type("text/plain")
 }
 
 /// Get random content.
 #[must_use]
 pub fn get_random_content() -> ResourceContents {
-    use rand::Rng;
+    use rand::RngExt;
     let mut rng = rand::rng();
     let random_number: u64 = rng.random();
     let random_float: f64 = rng.random();

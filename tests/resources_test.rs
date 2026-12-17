@@ -38,7 +38,7 @@ fn test_hello_content() {
         ResourceContents::TextResourceContents { text, .. } => {
             assert_eq!(text, "Hello, World!");
         }
-        ResourceContents::BlobResourceContents { .. } => panic!("Expected text content"),
+        _ => panic!("Expected text content"),
     }
 }
 
@@ -58,7 +58,7 @@ fn test_data_json_content_is_valid_json() {
             assert_eq!(parsed["name"], "test");
             assert_eq!(parsed["version"], "1.0");
         }
-        ResourceContents::BlobResourceContents { .. } => panic!("Expected text content"),
+        _ => panic!("Expected text content"),
     }
 }
 
@@ -83,7 +83,7 @@ fn test_image_png_content_is_base64() {
             let bytes = decoded.unwrap();
             assert_eq!(&bytes[0..4], &[0x89, b'P', b'N', b'G']);
         }
-        ResourceContents::TextResourceContents { .. } => panic!("Expected blob content"),
+        _ => panic!("Expected blob content"),
     }
 }
 
@@ -100,7 +100,7 @@ fn test_large_txt_content_is_over_10kb() {
         ResourceContents::TextResourceContents { text, .. } => {
             assert!(text.len() > 10_000, "Large file should be > 10KB");
         }
-        ResourceContents::BlobResourceContents { .. } => panic!("Expected text content"),
+        _ => panic!("Expected text content"),
     }
 }
 
@@ -127,7 +127,7 @@ fn test_read_button_app_resource() {
             assert!(text.contains("McpApp"));
             assert!(text.contains("ui/initialize"));
         }
-        ResourceContents::BlobResourceContents { .. } => panic!("Expected text content"),
+        _ => panic!("Expected text content"),
     }
 }
 
@@ -143,7 +143,7 @@ fn test_read_form_app_resource() {
             assert!(text.contains("McpApp"));
             assert!(text.contains("concat"));
         }
-        ResourceContents::BlobResourceContents { .. } => panic!("Expected text content"),
+        _ => panic!("Expected text content"),
     }
 }
 
@@ -159,7 +159,7 @@ fn test_read_carousel_app_resource() {
             assert!(text.contains("McpApp"));
             assert!(text.contains("Carousel"));
         }
-        ResourceContents::BlobResourceContents { .. } => panic!("Expected text content"),
+        _ => panic!("Expected text content"),
     }
 }
 
@@ -175,7 +175,7 @@ fn test_read_internal_only_app_resource() {
             assert!(text.contains("McpApp"));
             assert!(text.contains("Internal"));
         }
-        ResourceContents::BlobResourceContents { .. } => panic!("Expected text content"),
+        _ => panic!("Expected text content"),
     }
 }
 
@@ -209,7 +209,7 @@ fn test_counter_content() {
         ResourceContents::TextResourceContents { text, .. } => {
             assert!(text.contains("42"));
         }
-        ResourceContents::BlobResourceContents { .. } => panic!("Expected text content"),
+        _ => panic!("Expected text content"),
     }
 }
 
@@ -229,7 +229,7 @@ fn test_timestamp_content_is_rfc3339() {
             // RFC3339 format includes T and Z or timezone
             assert!(text.contains('T'));
         }
-        ResourceContents::BlobResourceContents { .. } => panic!("Expected text content"),
+        _ => panic!("Expected text content"),
     }
 }
 
@@ -244,13 +244,11 @@ fn test_random_content_changes() {
     let content1 = get_random_content();
     let content2 = get_random_content();
 
-    let text1 = match content1 {
-        ResourceContents::TextResourceContents { text, .. } => text,
-        ResourceContents::BlobResourceContents { .. } => panic!("Expected text content"),
+    let ResourceContents::TextResourceContents { text: text1, .. } = content1 else {
+        panic!("Expected text content");
     };
-    let text2 = match content2 {
-        ResourceContents::TextResourceContents { text, .. } => text,
-        ResourceContents::BlobResourceContents { .. } => panic!("Expected text content"),
+    let ResourceContents::TextResourceContents { text: text2, .. } = content2 else {
+        panic!("Expected text content");
     };
 
     // Very unlikely to get same random numbers twice
@@ -300,11 +298,11 @@ fn test_resource_handler_read_dynamic_counter() {
 
     let text1 = match &result1.contents[0] {
         ResourceContents::TextResourceContents { text, .. } => text.clone(),
-        ResourceContents::BlobResourceContents { .. } => panic!("Expected text"),
+        _ => panic!("Expected text"),
     };
     let text2 = match &result2.contents[0] {
         ResourceContents::TextResourceContents { text, .. } => text.clone(),
-        ResourceContents::BlobResourceContents { .. } => panic!("Expected text"),
+        _ => panic!("Expected text"),
     };
 
     assert!(text1.contains('1'));
@@ -321,7 +319,7 @@ fn test_resource_handler_read_template() {
         ResourceContents::TextResourceContents { text, .. } => {
             assert!(text.contains("example.txt"));
         }
-        ResourceContents::BlobResourceContents { .. } => panic!("Expected text content"),
+        _ => panic!("Expected text content"),
     }
 }
 
@@ -329,9 +327,54 @@ fn test_resource_handler_read_template() {
 fn test_resource_handler_read_unknown() {
     let handler = ResourceHandler::new();
     let request = ReadResourceRequestParams::new("test://nonexistent".to_string());
-    let result = handler.read_resource(&request);
+    let error = handler.read_resource(&request).unwrap_err();
 
-    assert!(result.is_err());
+    // SEP-2164: a dedicated code, with the URI in the error data.
+    assert_eq!(error.code, rmcp::model::ErrorCode::RESOURCE_NOT_FOUND);
+    assert_eq!(error.data.unwrap()["uri"], "test://nonexistent");
+}
+
+#[test]
+fn test_resource_handler_rejects_unissued_cursor() {
+    use rmcp::model::PaginatedRequestParams;
+
+    let handler = ResourceHandler::new();
+    let cursor = PaginatedRequestParams::default().with_cursor(Some("nope".to_string()));
+
+    assert!(handler.list_resources(Some(&cursor)).is_err());
+    assert!(handler.list_resource_templates(Some(&cursor)).is_err());
+}
+
+#[test]
+fn test_resource_handler_cache_hints() {
+    use rmcp::model::CacheScope;
+
+    let handler = ResourceHandler::new();
+
+    let listing = handler.list_resources(None).unwrap();
+    assert_eq!(listing.cache_scope, Some(CacheScope::Public));
+    assert!(listing.ttl_ms.is_some_and(|ttl| ttl > 0));
+
+    // Static content is shareable; dynamic content is fresh on every read.
+    let hello = ReadResourceRequestParams::new("test://static/hello.txt".to_string());
+    let hello = handler.read_resource(&hello).unwrap();
+    assert_eq!(hello.cache_scope, Some(CacheScope::Public));
+    assert!(hello.ttl_ms.is_some_and(|ttl| ttl > 0));
+
+    let counter = ReadResourceRequestParams::new("test://dynamic/counter".to_string());
+    let counter = handler.read_resource(&counter).unwrap();
+    assert_eq!(counter.cache_scope, Some(CacheScope::Private));
+    assert_eq!(counter.ttl_ms, Some(0));
+}
+
+#[test]
+fn test_every_dynamic_resource_is_subscribable() {
+    use mcp_test_server::resources::is_subscribable;
+
+    for resource in list_dynamic_resources() {
+        assert!(is_subscribable(&resource.uri), "{}", resource.uri);
+    }
+    assert!(!is_subscribable("test://static/hello.txt"));
 }
 
 #[test]
